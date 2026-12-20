@@ -1,0 +1,62 @@
+name: iPhoneCam
+
+options:
+  bundleIdPrefix: com.jefer30039
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+
+targets:
+  iPhoneCam:
+    type: application
+    platform: iOS
+    sources:
+      - path: iPhoneCam
+    info:
+      # Lo genera XcodeGen (no se versiona).
+      path: iPhoneCam/Info.plist
+      properties:
+        CFBundleDisplayName: iPhone Cam
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSCameraUsageDescription: iPhone Cam usa la cámara para transmitir video a tu computadora.
+        NSLocalNetworkUsageDescription: iPhone Cam usa la red local para enviar el video a tu computadora por Wi‑Fi.
+        NSBonjourServices:
+          - _iphonecam._tcp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jefer30039.iphonecam
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: NO
+
+  iPhoneCamTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: iPhoneCamTests
+    dependencies:
+      - target: iPhoneCam
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.jefer30039.iphonecam.tests
+
+schemes:
+  iPhoneCam:
+    build:
+      targets:
+        iPhoneCam: all
+    test:
+      targets:
+        - iPhoneCamTests

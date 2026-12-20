@@ -1,0 +1,77 @@
+name: Build iOS
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar XcodeGen
+        run: brew install xcodegen
+
+      - name: Generar proyecto Xcode
+        run: xcodegen generate
+
+      - name: Versión de Xcode
+        run: xcodebuild -version
+
+      - name: Tests unitarios (simulador)
+        run: |
+          set -o pipefail
+          UDID=$(xcrun simctl list devices available --json \
+            | jq -r '[.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | startswith("iPhone"))] | last | .udid')
+          echo "Simulador: $UDID"
+          xcodebuild test \
+            -project iPhoneCam.xcodeproj \
+            -scheme iPhoneCam \
+            -destination "id=$UDID" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Compilar para iPhone (sin firmar)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project iPhoneCam.xcodeproj \
+            -scheme iPhoneCam \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Empaquetar .ipa
+        run: |
+          rm -rf Payload iPhoneCam.ipa
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/iPhoneCam.app Payload/
+          zip -qry iPhoneCam.ipa Payload
+          ls -lh iPhoneCam.ipa
+
+      - name: Subir artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPhoneCam-ipa
+          path: ios/iPhoneCam.ipa
+          if-no-files-found: error
+
+      - name: Publicar Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ios/iPhoneCam.ipa
+          generate_release_notes: true

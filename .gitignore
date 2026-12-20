@@ -1,0 +1,11 @@
+# Generado por XcodeGen
+ios/*.xcodeproj/
+ios/iPhoneCam/Info.plist
+
+# Xcode / build
+ios/build/
+ios/Payload/
+*.ipa
+DerivedData/
+xcuserdata/
+.DS_Store
