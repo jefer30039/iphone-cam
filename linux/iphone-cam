@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# iphone-cam — recibe el video de la app «iPhone Cam» y lo publica como webcam
+# en un dispositivo v4l2loopback (por defecto /dev/video11, «iPhone Cam»).
+#
+#   iphone-cam                 por USB (usa iproxy / usbmuxd)
+#   iphone-cam --wifi IP       por Wi‑Fi, conectándose directo a la IP del iPhone
+#   iphone-cam --help
+#
+# Se reconecta solo si se cae la señal. Ctrl+C (o cerrar la ventana) apaga la cámara.
+
+set -uo pipefail
+
+PORT="${IPHONE_CAM_PORT:-5000}"
+DEVICE="${IPHONE_CAM_DEVICE:-/dev/video11}"
+LABEL="iPhone Cam"
+FPS=30
+MODE="usb"
+HOST="127.0.0.1"
+
+IPROXY_PID=""
+FFMPEG_PID=""
+ERRLOG=""
+
+log() { printf '[iphone-cam] %s\n' "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+
+usage() {
+  cat <<EOF
+Uso: iphone-cam [opciones]
+
+  --usb            Conectar por cable USB (predeterminado).
+  --wifi IP        Conectar por Wi‑Fi a la IP que muestra la app.
+  --device RUTA    Dispositivo v4l2loopback de salida (predeterminado: $DEVICE).
+  --port N         Puerto TCP de la app (predeterminado: $PORT).
+  -h, --help       Mostrar esta ayuda.
+
+Variables de entorno: IPHONE_CAM_DEVICE, IPHONE_CAM_PORT.
+EOF
+}
+
+# --- Argumentos --------------------------------------------------------------
+
+while (($#)); do
+  case "$1" in
+    --usb) MODE="usb"; HOST="127.0.0.1"; shift ;;
+    --wifi)
+      MODE="wifi"; shift
+      if (($#)) && [[ $1 != -* ]]; then
+        HOST="$1"; shift
+      else
+        die "Indica la IP del iPhone (la muestra la app): iphone-cam --wifi 192.168.1.50"
+      fi
+      ;;
+    --device) DEVICE="${2:?falta la ruta del dispositivo}"; shift 2 ;;
+    --port) PORT="${2:?falta el puerto}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "Opción desconocida: $1 (usa --help)" ;;
+  esac
+done
+
+# --- Comprobaciones ----------------------------------------------------------
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || die "Falta '$1'. Instálalo con: sudo apt install $2"
+}
+
+need ffmpeg ffmpeg
+if [[ $MODE == usb ]]; then
+  need iproxy libusbmuxd-tools
+  need idevice_id libimobiledevice-utils
+fi
+
+# Una sola instancia a la vez.
+LOCK="${XDG_RUNTIME_DIR:-/tmp}/iphone-cam.lock"
+exec 9>"$LOCK"
+flock -n 9 || die "iphone-cam ya se está ejecutando."
+
+ensure_device() {
+  [[ -e $DEVICE ]] && return 0
+
+  if [[ ! -d /sys/module/v4l2loopback ]]; then
+    if grep -qs '^options v4l2loopback' /etc/modprobe.d/*.conf; then
+      log "Cargando v4l2loopback (pedirá tu contraseña)…"
+      pkexec modprobe v4l2loopback || die "No se pudo cargar v4l2loopback."
+      sleep 1
+      [[ -e $DEVICE ]] && return 0
+    else
+      die "v4l2loopback no está configurado. Ejecuta linux/install.sh"
+    fi
+  fi
+
+  # El módulo está cargado pero sin nuestro dispositivo (p. ej. lo cargó otro
+  # script solo con /dev/video10). Intentar agregarlo sin descargar el módulo,
+  # para no tumbar las otras cámaras virtuales.
+  if command -v v4l2loopback-ctl >/dev/null 2>&1 && [[ -e /dev/v4l2loopback ]]; then
+    log "Creando $DEVICE «$LABEL» (pedirá tu contraseña)…"
+    if pkexec v4l2loopback-ctl add -n "$LABEL" -x 1 "$DEVICE" >/dev/null; then
+      sleep 1
+      [[ -e $DEVICE ]] && return 0
+    fi
+  fi
+
+  die "$DEVICE no existe. Cierra las otras cámaras virtuales y recarga el módulo:
+    sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback"
+}
+
+ensure_device
+
+# ffmpeg >= 5.1 usa -fps_mode; los anteriores, -vsync.
+if ffmpeg -hide_banner -h long 2>/dev/null | grep -q -- '-fps_mode'; then
+  FPS_MODE=(-fps_mode passthrough)
+else
+  FPS_MODE=(-vsync passthrough)
+fi
+
+# --- Limpieza ----------------------------------------------------------------
+
+cleanup() {
+  trap - EXIT INT TERM HUP
+  [[ -n $FFMPEG_PID ]] && kill "$FFMPEG_PID" 2>/dev/null
+  [[ -n $IPROXY_PID ]] && kill "$IPROXY_PID" 2>/dev/null
+  wait 2>/dev/null
+  [[ -n $ERRLOG ]] && rm -f "$ERRLOG"
+  log "Cámara apagada."
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# --- USB ---------------------------------------------------------------------
+
+wait_for_iphone() {
+  local warned=0
+  until [[ -n $(idevice_id -l 2>/dev/null) ]]; do
+    ((warned)) || { log "Esperando el iPhone por USB (conéctalo y desbloquéalo)…"; warned=1; }
+    sleep 2
+  done
+  if command -v idevicepair >/dev/null 2>&1 && ! idevicepair validate >/dev/null 2>&1; then
+    log "Toca «Confiar» en el iPhone para emparejarlo con esta computadora…"
+    until idevicepair pair >/dev/null 2>&1; do sleep 2; done
+    log "iPhone emparejado."
+  fi
+}
+
+start_iproxy() {
+  local args=()
+  # Las versiones nuevas escuchan en todas las interfaces salvo que se pida --local.
+  iproxy --help 2>&1 | grep -q -- '--local' && args+=(--local)
+  iproxy "${args[@]}" "$PORT" "$PORT" >/dev/null 2>&1 &
+  IPROXY_PID=$!
+  sleep 0.5
+  kill -0 "$IPROXY_PID" 2>/dev/null || die "iproxy no arrancó (¿el puerto $PORT está ocupado?)"
+}
+
+# --- Bucle principal ---------------------------------------------------------
+
+ERRLOG=$(mktemp -t iphone-cam.XXXXXX)
+log "Salida: $DEVICE («$LABEL»). Modo: $MODE. Ctrl+C para salir."
+
+last_msg=""
+while true; do
+  if [[ $MODE == usb ]]; then
+    wait_for_iphone
+    if [[ -z $IPROXY_PID ]] || ! kill -0 "$IPROXY_PID" 2>/dev/null; then
+      start_iproxy
+    fi
+  fi
+
+  : >"$ERRLOG"
+  ffmpeg -hide_banner -nostdin -nostats -loglevel info \
+    -fflags nobuffer -flags low_delay \
+    -probesize 1000000 -analyzeduration 500000 \
+    -rw_timeout 5000000 \
+    -framerate "$FPS" -f h264 -i "tcp://$HOST:$PORT" \
+    -pix_fmt yuv420p "${FPS_MODE[@]}" \
+    -f v4l2 "$DEVICE" 2>"$ERRLOG" &
+  FFMPEG_PID=$!
+
+  announced=0
+  while kill -0 "$FFMPEG_PID" 2>/dev/null; do
+    if ((!announced)) && grep -q '^Output #0' "$ERRLOG"; then
+      log "✓ Transmitiendo en $DEVICE"
+      announced=1
+      last_msg=""
+    fi
+    sleep 0.5
+  done
+  wait "$FFMPEG_PID" 2>/dev/null
+  FFMPEG_PID=""
+
+  if ((announced)); then
+    log "Se perdió la señal; reconectando…"
+  else
+    msg=$(grep -v '^\s*$' "$ERRLOG" | tail -n 1)
+    if [[ $msg != "$last_msg" ]]; then
+      log "Esperando a que la app transmita (abre iPhone Cam y toca «Transmitir»)…"
+      [[ -n $msg ]] && log "  ffmpeg: $msg"
+      last_msg=$msg
+    fi
+  fi
+  sleep 1
+done
