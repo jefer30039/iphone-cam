@@ -30,6 +30,8 @@ targets:
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         NSCameraUsageDescription: iPhone Cam usa la cámara para transmitir video a tu computadora.
         NSLocalNetworkUsageDescription: iPhone Cam usa la red local para enviar el video a tu computadora por Wi‑Fi.
         NSBonjourServices:
