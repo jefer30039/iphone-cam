@@ -36,6 +36,7 @@ final class StreamController {
     @ObservationIgnored let camera = CameraCapture()
     @ObservationIgnored private var encoder: H264Encoder?
     @ObservationIgnored private var server: StreamServer?
+    @ObservationIgnored private let advertiser = BonjourAdvertiser()
 
     // MARK: - Ciclo de vida
 
@@ -94,6 +95,7 @@ final class StreamController {
                 DispatchQueue.main.async { self?.handle(event) }
             }
             try server.start()
+            advertiser.start(port: Self.port)
 
             // Solo se codifica cuando hay alguien mirando (ahorra batería y temperatura).
             camera.setSampleHandler { [weak encoder, weak server] sampleBuffer in
@@ -119,6 +121,7 @@ final class StreamController {
         UIApplication.shared.isIdleTimerDisabled = false
 
         let encoder = self.encoder
+        advertiser.stop()
         server?.stop()
         server = nil
         self.encoder = nil

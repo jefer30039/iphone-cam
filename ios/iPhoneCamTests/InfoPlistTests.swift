@@ -15,6 +15,6 @@ final class InfoPlistTests: XCTestCase {
 
     func testBonjourServiceDeclared() {
         let services = info["NSBonjourServices"] as? [String] ?? []
-        XCTAssertTrue(services.contains("_iphonecam._tcp"))
+        XCTAssertTrue(Set(services).isSuperset(of: BonjourAdvertiser.serviceTypes))
     }
 }
