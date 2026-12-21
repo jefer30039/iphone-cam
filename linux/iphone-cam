@@ -3,6 +3,7 @@
 # en un dispositivo v4l2loopback (por defecto /dev/video11, «iPhone Cam»).
 #
 #   iphone-cam                 por USB (usa iproxy / usbmuxd)
+#   iphone-cam --wifi          por Wi‑Fi, buscando el iPhone en la red
 #   iphone-cam --wifi IP       por Wi‑Fi, conectándose directo a la IP del iPhone
 #   iphone-cam --help
 #
@@ -16,6 +17,7 @@ LABEL="iPhone Cam"
 FPS=30
 MODE="usb"
 HOST="127.0.0.1"
+DISCOVER=0
 
 IPROXY_PID=""
 FFMPEG_PID=""
@@ -29,7 +31,8 @@ usage() {
 Uso: iphone-cam [opciones]
 
   --usb            Conectar por cable USB (predeterminado).
-  --wifi IP        Conectar por Wi‑Fi a la IP que muestra la app.
+  --wifi [IP]      Conectar por Wi‑Fi. Sin IP, busca el iPhone en la red;
+                   si no lo encuentra, usa la IP que muestra la app.
   --device RUTA    Dispositivo v4l2loopback de salida (predeterminado: $DEVICE).
   --port N         Puerto TCP de la app (predeterminado: $PORT).
   -h, --help       Mostrar esta ayuda.
@@ -42,13 +45,13 @@ EOF
 
 while (($#)); do
   case "$1" in
-    --usb) MODE="usb"; HOST="127.0.0.1"; shift ;;
+    --usb) MODE="usb"; HOST="127.0.0.1"; DISCOVER=0; shift ;;
     --wifi)
       MODE="wifi"; shift
       if (($#)) && [[ $1 != -* ]]; then
-        HOST="$1"; shift
+        HOST="$1"; DISCOVER=0; shift
       else
-        die "Indica la IP del iPhone (la muestra la app): iphone-cam --wifi 192.168.1.50"
+        HOST=""; DISCOVER=1
       fi
       ;;
     --device) DEVICE="${2:?falta la ruta del dispositivo}"; shift 2 ;;
@@ -69,6 +72,8 @@ if [[ $MODE == usb ]]; then
   need iproxy libusbmuxd-tools
   need idevice_id libimobiledevice-utils
 fi
+
+((DISCOVER)) && need avahi-browse avahi-utils
 
 # Una sola instancia a la vez.
 LOCK="${XDG_RUNTIME_DIR:-/tmp}/iphone-cam.lock"
@@ -151,18 +156,53 @@ start_iproxy() {
   kill -0 "$IPROXY_PID" 2>/dev/null || die "iproxy no arrancó (¿el puerto $PORT está ocupado?)"
 }
 
+# --- Wi‑Fi -------------------------------------------------------------------
+
+# Imprime «IP puerto» del iPhone que está transmitiendo, o falla si no hay ninguno.
+discover_iphone() {
+  local found
+  # Anuncio de la app. Dentro de LiveContainer solo llega el de _http._tcp.
+  found=$({ timeout 5 avahi-browse -rtp _iphonecam._tcp & timeout 5 avahi-browse -rtp _http._tcp & wait; } 2>/dev/null |
+    awk -F';' '$1 == "=" && $3 == "IPv4" && /app=iphonecam/ { print $8, $9; exit }')
+  [[ -n $found ]] && { echo "$found"; return 0; }
+
+  # Sin anuncio de la app: iOS anuncia el iPhone por su cuenta; ver si alguno
+  # tiene abierto el puerto de la app.
+  local ip
+  while read -r ip; do
+    if timeout 1 bash -c '</dev/tcp/"$0"/"$1"' "$ip" "$PORT" 2>/dev/null; then
+      echo "$ip $PORT"
+      return 0
+    fi
+  done < <(timeout 5 avahi-browse -rtp _apple-mobdev2._tcp 2>/dev/null |
+    awk -F';' '$1 == "=" && $3 == "IPv4" && !seen[$8]++ { print $8 }')
+  return 1
+}
+
 # --- Bucle principal ---------------------------------------------------------
 
 ERRLOG=$(mktemp -t iphone-cam.XXXXXX)
 log "Salida: $DEVICE («$LABEL»). Modo: $MODE. Ctrl+C para salir."
 
 last_msg=""
+searching=0
+STREAM_PORT=$PORT
 while true; do
   if [[ $MODE == usb ]]; then
     wait_for_iphone
     if [[ -z $IPROXY_PID ]] || ! kill -0 "$IPROXY_PID" 2>/dev/null; then
       start_iproxy
     fi
+  elif ((DISCOVER)); then
+    if ! found=$(discover_iphone); then
+      ((searching)) || log "Buscando el iPhone en la red (abre iPhone Cam y toca «Transmitir»)…"
+      searching=1
+      sleep 1
+      continue
+    fi
+    searching=0
+    read -r HOST STREAM_PORT <<<"$found"
+    log "iPhone encontrado en $HOST:$STREAM_PORT"
   fi
 
   : >"$ERRLOG"
@@ -170,7 +210,7 @@ while true; do
     -fflags nobuffer -flags low_delay \
     -probesize 1000000 -analyzeduration 500000 \
     -rw_timeout 5000000 \
-    -framerate "$FPS" -f h264 -i "tcp://$HOST:$PORT" \
+    -framerate "$FPS" -f h264 -i "tcp://$HOST:$STREAM_PORT" \
     -pix_fmt yuv420p "${FPS_MODE[@]}" \
     -f v4l2 "$DEVICE" 2>"$ERRLOG" &
   FFMPEG_PID=$!
