@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=iPhone Cam
+Comment=Usar el iPhone como webcam
+Exec=@BIN@/iphone-cam-gui
+Icon=camera-web
+Terminal=false
+Categories=AudioVideo;Video;
+StartupWMClass=io.github.jefer30039.iphonecam
