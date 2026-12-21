@@ -3,6 +3,7 @@
 # en un dispositivo v4l2loopback (por defecto /dev/video11, «iPhone Cam»).
 #
 #   iphone-cam                 por USB (usa iproxy / usbmuxd)
+#   iphone-cam --auto          por USB si el iPhone está conectado; si no, por Wi‑Fi
 #   iphone-cam --wifi          por Wi‑Fi, buscando el iPhone en la red
 #   iphone-cam --wifi IP       por Wi‑Fi, conectándose directo a la IP del iPhone
 #   iphone-cam --help
@@ -15,16 +16,30 @@ PORT="${IPHONE_CAM_PORT:-5000}"
 DEVICE="${IPHONE_CAM_DEVICE:-/dev/video11}"
 LABEL="iPhone Cam"
 FPS=30
+# Tamaño fijo de la webcam: la app puede cambiar entre 1080p y 720p en plena llamada,
+# pero v4l2loopback no puede cambiar de formato mientras alguien la está viendo.
+OUT_SIZE="1920:1080"
 MODE="usb"
 HOST="127.0.0.1"
 DISCOVER=0
+STATUS=0
 
 IPROXY_PID=""
 FFMPEG_PID=""
 ERRLOG=""
 
 log() { printf '[iphone-cam] %s\n' "$*" >&2; }
-die() { log "ERROR: $*"; exit 1; }
+die() { log "ERROR: $*"; status error "$*"; exit 1; }
+
+# Con --status, estado legible por máquina en stdout (lo usa iphone-cam-gui):
+# «usb», «pair», «search», «app», «live IP PUERTO_DE_CONTROL», «lost», «error MENSAJE».
+last_status=""
+status() {
+  ((STATUS)) || return 0
+  [[ $* == "$last_status" ]] && return 0
+  last_status=$*
+  printf '%s\n' "$*"
+}
 
 usage() {
   cat <<EOF
@@ -33,6 +48,8 @@ Uso: iphone-cam [opciones]
   --usb            Conectar por cable USB (predeterminado).
   --wifi [IP]      Conectar por Wi‑Fi. Sin IP, busca el iPhone en la red;
                    si no lo encuentra, usa la IP que muestra la app.
+  --auto           USB si el iPhone está conectado por cable; si no, Wi‑Fi.
+  --status         Imprimir el estado en stdout (para la ventana iphone-cam-gui).
   --device RUTA    Dispositivo v4l2loopback de salida (predeterminado: $DEVICE).
   --port N         Puerto TCP de la app (predeterminado: $PORT).
   -h, --help       Mostrar esta ayuda.
@@ -54,6 +71,8 @@ while (($#)); do
         HOST=""; DISCOVER=1
       fi
       ;;
+    --auto) MODE="auto"; HOST=""; DISCOVER=1; shift ;;
+    --status) STATUS=1; shift ;;
     --device) DEVICE="${2:?falta la ruta del dispositivo}"; shift 2 ;;
     --port) PORT="${2:?falta el puerto}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -68,7 +87,7 @@ need() {
 }
 
 need ffmpeg ffmpeg
-if [[ $MODE == usb ]]; then
+if [[ $MODE != wifi ]]; then
   need iproxy libusbmuxd-tools
   need idevice_id libimobiledevice-utils
 fi
@@ -136,24 +155,39 @@ trap 'exit 130' INT TERM HUP
 wait_for_iphone() {
   local warned=0
   until [[ -n $(idevice_id -l 2>/dev/null) ]]; do
+    status usb
     ((warned)) || { log "Esperando el iPhone por USB (conéctalo y desbloquéalo)…"; warned=1; }
     sleep 2
   done
   if command -v idevicepair >/dev/null 2>&1 && ! idevicepair validate >/dev/null 2>&1; then
+    status pair
     log "Toca «Confiar» en el iPhone para emparejarlo con esta computadora…"
     until idevicepair pair >/dev/null 2>&1; do sleep 2; done
     log "iPhone emparejado."
   fi
 }
 
+# Para --auto: ¿hay un iPhone por cable y ya emparejado? Si falta emparejarlo,
+# hace aparecer el aviso «Confiar» en el teléfono y mientras tanto se sigue por Wi‑Fi.
+pair_denied=0
+usb_ready() {
+  [[ -n $(idevice_id -l 2>/dev/null) ]] || return 1
+  idevicepair validate >/dev/null 2>&1 && return 0
+  ((pair_denied)) && return 1
+  local answer
+  answer=$(idevicepair pair 2>&1) && return 0
+  [[ $answer == *denied* ]] && pair_denied=1
+  return 1
+}
+
 start_iproxy() {
   local args=()
-  # Las versiones nuevas escuchan en todas las interfaces salvo que se pida --local.
+  # --local = solo dispositivos por cable. El segundo par es el canal de control.
   iproxy --help 2>&1 | grep -q -- '--local' && args+=(--local)
-  iproxy "${args[@]}" "$PORT" "$PORT" >/dev/null 2>&1 &
+  iproxy "${args[@]}" "$PORT:$PORT" "$((PORT + 1)):$((PORT + 1))" >/dev/null 2>&1 &
   IPROXY_PID=$!
   sleep 0.5
-  kill -0 "$IPROXY_PID" 2>/dev/null || die "iproxy no arrancó (¿el puerto $PORT está ocupado?)"
+  kill -0 "$IPROXY_PID" 2>/dev/null || die "iproxy no arrancó (¿el puerto $PORT o el $((PORT + 1)) está ocupado?)"
 }
 
 # --- Wi‑Fi -------------------------------------------------------------------
@@ -185,24 +219,39 @@ ERRLOG=$(mktemp -t iphone-cam.XXXXXX)
 log "Salida: $DEVICE («$LABEL»). Modo: $MODE. Ctrl+C para salir."
 
 last_msg=""
+last_found=""
 searching=0
 STREAM_PORT=$PORT
+usb_failed=0
 while true; do
-  if [[ $MODE == usb ]]; then
-    wait_for_iphone
+  transport=$MODE
+  if [[ $MODE == auto ]]; then
+    # Si el cable está pero por ahí no llega video, alternar con el Wi‑Fi.
+    if ((!usb_failed)) && usb_ready; then transport=usb; else transport=wifi; fi
+    usb_failed=0
+  fi
+
+  if [[ $transport == usb ]]; then
+    HOST="127.0.0.1"
+    STREAM_PORT=$PORT
+    [[ $MODE == usb ]] && wait_for_iphone
     if [[ -z $IPROXY_PID ]] || ! kill -0 "$IPROXY_PID" 2>/dev/null; then
       start_iproxy
     fi
   elif ((DISCOVER)); then
-    if ! found=$(discover_iphone); then
+    # En segundo plano + wait para que cerrar no tenga que esperar a la búsqueda.
+    discover_iphone >"$ERRLOG" 9>&- &
+    wait $!
+    if ! read -r HOST STREAM_PORT <"$ERRLOG"; then
+      status search
       ((searching)) || log "Buscando el iPhone en la red (abre iPhone Cam y toca «Transmitir»)…"
       searching=1
       sleep 1
       continue
     fi
     searching=0
-    read -r HOST STREAM_PORT <<<"$found"
-    log "iPhone encontrado en $HOST:$STREAM_PORT"
+    [[ $HOST == "$last_found" ]] || log "iPhone encontrado en $HOST:$STREAM_PORT"
+    last_found=$HOST
   fi
 
   : >"$ERRLOG"
@@ -211,7 +260,7 @@ while true; do
     -probesize 1000000 -analyzeduration 500000 \
     -rw_timeout 5000000 \
     -framerate "$FPS" -f h264 -i "tcp://$HOST:$STREAM_PORT" \
-    -pix_fmt yuv420p "${FPS_MODE[@]}" \
+    -vf "scale=$OUT_SIZE" -pix_fmt yuv420p "${FPS_MODE[@]}" \
     -f v4l2 "$DEVICE" 2>"$ERRLOG" &
   FFMPEG_PID=$!
 
@@ -219,6 +268,7 @@ while true; do
   while kill -0 "$FFMPEG_PID" 2>/dev/null; do
     if ((!announced)) && grep -q '^Output #0' "$ERRLOG"; then
       log "✓ Transmitiendo en $DEVICE"
+      status live "$HOST" "$((STREAM_PORT + 1))"
       announced=1
       last_msg=""
     fi
@@ -229,7 +279,11 @@ while true; do
 
   if ((announced)); then
     log "Se perdió la señal; reconectando…"
+    status lost
   else
+    [[ $transport == usb ]] && usb_failed=1
+    # En automático se alternan cable y Wi‑Fi: para el usuario, sigue buscando.
+    if [[ $MODE == auto ]]; then status search; else status app; fi
     msg=$(grep -v '^\s*$' "$ERRLOG" | tail -n 1)
     if [[ $msg != "$last_msg" ]]; then
       log "Esperando a que la app transmita (abre iPhone Cam y toca «Transmitir»)…"

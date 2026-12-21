@@ -1,0 +1,335 @@
+#!/usr/bin/python3
+"""Ventana de «iPhone Cam»: arranca iphone-cam, muestra su estado y controla la cámara.
+
+Cerrar la ventana apaga la cámara. Usa el Python del sistema porque necesita python3-gi.
+"""
+
+import json
+import os
+import shutil
+import signal
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "io.github.jefer30039.iphonecam"
+MODES = [("Automático", "--auto"), ("USB", "--usb"), ("Wi‑Fi", "--wifi")]
+LENSES = {"ultrawide": "Ultra gran angular (0,5×)", "wide": "Principal (1×)", "tele": "Teleobjetivo", "front": "Frontal"}
+STATUS = {
+    "usb": ("Esperando el iPhone", "Conéctalo por USB y desbloquéalo."),
+    "pair": ("Falta emparejar", "Toca «Confiar» en el iPhone."),
+    "search": ("Buscando el iPhone", "Abre iPhone Cam en el teléfono y toca «Transmitir»."),
+    "app": ("Esperando a la app", "Abre iPhone Cam en el teléfono y toca «Transmitir»."),
+    "lost": ("Se perdió la señal", "Reconectando…"),
+}
+
+
+def receiver_path():
+    sibling = os.path.join(os.path.dirname(os.path.realpath(__file__)), "iphone-cam")
+    return sibling if os.access(sibling, os.X_OK) else shutil.which("iphone-cam")
+
+
+class Control:
+    """Canal de control: una línea JSON por mensaje en cada sentido."""
+
+    def __init__(self, on_state):
+        self.on_state = on_state
+        self.address = None
+        self.connection = None
+        self.cancellable = None
+        self.pending = {}
+        self.flush_id = 0
+        self.retry_id = 0
+
+    def open(self, host, port):
+        self.close()
+        self.address = (host, port)
+        self._connect()
+
+    def close(self):
+        self.address = None
+        self._disconnect()
+        if self.retry_id:
+            GLib.source_remove(self.retry_id)
+            self.retry_id = 0
+
+    def set(self, **values):
+        """Junta los cambios seguidos (p. ej. arrastrar el zoom) en un envío cada 50 ms."""
+        self.pending.update(values)
+        if not self.flush_id:
+            self.flush_id = GLib.timeout_add(50, self._flush)
+
+    def is_pending(self, key):
+        return key in self.pending
+
+    def _connect(self):
+        self.retry_id = 0
+        self.cancellable = Gio.Cancellable()
+        client = Gio.SocketClient(timeout=0)
+        client.connect_to_host_async(self.address[0], self.address[1], self.cancellable, self._connected, self.cancellable)
+        return GLib.SOURCE_REMOVE
+
+    def _connected(self, client, result, cancellable):
+        try:
+            connection = client.connect_to_host_finish(result)
+        except GLib.Error:
+            self._failed(cancellable)
+            return
+        if cancellable.is_cancelled():
+            return
+        self.connection = connection
+        reader = Gio.DataInputStream.new(connection.get_input_stream())
+        reader.read_line_async(GLib.PRIORITY_DEFAULT, cancellable, self._line, cancellable)
+
+    def _line(self, reader, result, cancellable):
+        try:
+            line, _ = reader.read_line_finish_utf8(result)
+        except GLib.Error:
+            line = None
+        if cancellable.is_cancelled():
+            return
+        if line is None:
+            self._failed(cancellable)
+            return
+        try:
+            state = json.loads(line)
+        except ValueError:
+            state = {}
+        if "lens" in state:
+            self.on_state(state)
+        reader.read_line_async(GLib.PRIORITY_DEFAULT, cancellable, self._line, cancellable)
+
+    def _failed(self, cancellable):
+        if cancellable.is_cancelled():
+            return
+        self._disconnect()
+        if self.address:
+            self.retry_id = GLib.timeout_add_seconds(2, self._connect)
+
+    def _disconnect(self):
+        if self.cancellable:
+            self.cancellable.cancel()
+        self.cancellable = None
+        self.connection = None
+        self.pending = {}
+        self.on_state(None)
+
+    def _flush(self):
+        self.flush_id = 0
+        if self.connection and self.pending:
+            data = (json.dumps(self.pending) + "\n").encode()
+            try:
+                self.connection.get_output_stream().write_all(data, None)
+            except GLib.Error:
+                pass
+        self.pending = {}
+        return GLib.SOURCE_REMOVE
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="iPhone Cam", default_width=420, default_height=660)
+        self.process = None
+        self.generation = 0
+        self.updating = False
+        self.lenses = []
+        self.control = Control(self.show_state)
+
+        self.status_title = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        self.status_title.add_css_class("title-2")
+        self.status_text = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        self.status_text.add_css_class("dim-label")
+        self.retry = Gtk.Button(label="Reintentar", halign=Gtk.Align.CENTER, visible=False)
+        self.retry.add_css_class("pill")
+        self.retry.add_css_class("suggested-action")
+        self.retry.connect("clicked", lambda _: self.start())
+        status = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=12, margin_bottom=6)
+        for child in (Gtk.Image(icon_name="camera-web-symbolic", pixel_size=56, css_classes=["dim-label"]),
+                      self.status_title, self.status_text, self.retry):
+            status.append(child)
+
+        self.mode = Adw.ComboRow(title="Conexión", model=Gtk.StringList.new([name for name, _ in MODES]))
+        self.mode.connect("notify::selected", lambda *_: self.start())
+        connection = Adw.PreferencesGroup()
+        connection.add(self.mode)
+
+        self.controls = Adw.PreferencesGroup(title="Cámara", visible=False)
+        self.lens = self.combo("Lente", lambda i: self.control.set(lens=self.lenses[i]))
+        self.resolutions = ["720p", "1080p"]
+        self.resolution = self.combo("Resolución", lambda i: self.control.set(resolution=self.resolutions[i]))
+        self.resolution.set_model(Gtk.StringList.new(self.resolutions))
+        self.zoom = self.slider("Zoom", "zoom", 0.1, lambda v: f"{v:.1f}×")
+        self.exposure = self.slider("Exposición", "exposure", 0.1, lambda v: f"{v:+.1f}")
+        self.locked = self.switch("Bloquear enfoque y exposición", "locked")
+        self.torch = self.switch("Linterna", "torch")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+                      margin_start=16, margin_end=16, margin_top=6, margin_bottom=20)
+        for child in (status, connection, self.controls):
+            box.append(child)
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        toolbar.set_content(Gtk.ScrolledWindow(child=box, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.set_content(toolbar)
+
+        self.connect("close-request", self.on_close)
+        self.start()
+
+    # --- Controles -----------------------------------------------------------
+
+    def combo(self, title, on_select):
+        row = Adw.ComboRow(title=title)
+
+        def selected(row, _):
+            if not self.updating and row.get_selected() != Gtk.INVALID_LIST_POSITION:
+                on_select(row.get_selected())
+
+        row.connect("notify::selected", selected)
+        self.controls.add(row)
+        return row
+
+    def switch(self, title, key):
+        row = Adw.SwitchRow(title=title)
+
+        def toggled(row, _):
+            if not self.updating:
+                self.control.set(**{key: row.get_active()})
+
+        row.connect("notify::active", toggled)
+        self.controls.add(row)
+        return row
+
+    def slider(self, title, key, step, text):
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, step)
+        scale.set_size_request(200, -1)
+        scale.set_valign(Gtk.Align.CENTER)
+        scale.set_draw_value(True)
+        scale.set_value_pos(Gtk.PositionType.RIGHT)
+        scale.set_format_value_func(lambda _, value: text(value))
+
+        def changed(scale):
+            if not self.updating:
+                self.control.set(**{key: round(scale.get_value(), 2)})
+
+        scale.connect("value-changed", changed)
+        row = Adw.ActionRow(title=title)
+        row.add_suffix(scale)
+        self.controls.add(row)
+        scale.row = row
+        return scale
+
+    def show_state(self, state):
+        """Refleja el estado que manda el iPhone; `None` si no hay canal de control."""
+        self.controls.set_visible(state is not None)
+        if state is None:
+            return
+        self.updating = True
+        if state["lenses"] != self.lenses:
+            self.lenses = state["lenses"]
+            self.lens.set_model(Gtk.StringList.new([LENSES.get(lens, lens) for lens in self.lenses]))
+        if state["lens"] in self.lenses:
+            self.lens.set_selected(self.lenses.index(state["lens"]))
+        if state["resolution"] in self.resolutions:
+            self.resolution.set_selected(self.resolutions.index(state["resolution"]))
+        reduced = state["activeResolution"] != state["resolution"]
+        self.resolution.set_subtitle(f"El iPhone está caliente: va a {state['activeResolution']}" if reduced else "")
+        for scale, key, low, high in ((self.zoom, "zoom", 1, state["maxZoom"]),
+                                      (self.exposure, "exposure", state["minExposure"], state["maxExposure"])):
+            scale.row.set_visible(low < high)
+            # No pelear con el usuario mientras arrastra.
+            if low < high and not self.control.is_pending(key):
+                scale.set_range(low, high)
+                scale.set_value(state[key])
+        self.exposure.row.set_sensitive(not state["locked"])
+        self.locked.set_active(state["locked"])
+        self.torch.set_visible(state["hasTorch"])
+        self.torch.set_active(state["torch"])
+        self.updating = False
+
+    # --- Receptor ------------------------------------------------------------
+
+    def start(self):
+        self.stop()
+        self.retry.set_visible(False)
+        self.show_status("Iniciando…", "")
+        path = receiver_path()
+        if not path:
+            self.show_error("No se encontró iphone-cam. Ejecuta linux/install.sh")
+            return
+        # pdeathsig: si la ventana muere de golpe, la cámara también se apaga.
+        command = ["setpriv", "--pdeathsig", "TERM", path, MODES[self.mode.get_selected()][1], "--status"]
+        try:
+            self.process = Gio.Subprocess.new(command, Gio.SubprocessFlags.STDOUT_PIPE)
+        except GLib.Error as error:
+            self.show_error(error.message)
+            return
+        self.generation += 1
+        reader = Gio.DataInputStream.new(self.process.get_stdout_pipe())
+        reader.read_line_async(GLib.PRIORITY_DEFAULT, None, self.on_line, self.generation)
+
+    def stop(self):
+        self.control.close()
+        if self.process:
+            self.generation += 1
+            process, self.process = self.process, None
+            process.send_signal(signal.SIGTERM)
+            # El receptor usa un lock de instancia única: esperar a que lo suelte.
+            process.wait(None)
+
+    def on_line(self, reader, result, generation):
+        if generation != self.generation:
+            return
+        try:
+            line, _ = reader.read_line_finish_utf8(result)
+        except GLib.Error:
+            line = None
+        if line is None:
+            self.process = None
+            self.control.close()
+            if not self.retry.get_visible():
+                self.show_error("El receptor se cerró.")
+            return
+        self.on_status(line)
+        reader.read_line_async(GLib.PRIORITY_DEFAULT, None, self.on_line, generation)
+
+    def on_status(self, line):
+        name, _, detail = line.partition(" ")
+        if name == "live":
+            host, port = detail.split()
+            self.show_status("Transmitiendo", f"Elige «iPhone Cam» como cámara.\nConectado por {'USB' if host == '127.0.0.1' else 'Wi‑Fi'}.")
+            self.control.open(host, int(port))
+            return
+        self.control.close()
+        if name == "error":
+            self.show_error(detail)
+        elif name in STATUS:
+            self.show_status(*STATUS[name])
+
+    def show_status(self, title, description):
+        self.status_title.set_text(title)
+        self.status_text.set_text(description)
+
+    def show_error(self, message):
+        self.show_status("No se pudo iniciar", message)
+        self.retry.set_visible(True)
+
+    def on_close(self, _):
+        self.set_visible(False)
+        self.stop()
+        return False
+
+
+def main():
+    app = Adw.Application(application_id=APP_ID)
+    app.connect("activate", lambda app: (app.get_active_window() or Window(app)).present())
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: app.get_active_window() and app.get_active_window().close())
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
