@@ -1,7 +1,7 @@
 import AVFoundation
 import UIKit
 
-enum Resolution: String, CaseIterable, Identifiable {
+enum Resolution: String, CaseIterable, Codable, Identifiable {
     case hd720 = "720p"
     case hd1080 = "1080p"
 
@@ -41,12 +41,16 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     }
 
     static let fps: Int32 = 30
+    /// Más allá de esto el zoom digital ya no sirve para una videollamada.
+    private static let zoomLimit = 8.0
+    private static let exposureLimit = 3.0
 
     let session = AVCaptureSession()
 
     private let sessionQueue = DispatchQueue(label: "iphonecam.camera.session")
     private let videoQueue = DispatchQueue(label: "iphonecam.camera.video", qos: .userInteractive)
     private let output = AVCaptureVideoDataOutput()
+    /// Solo se toca en `sessionQueue`.
     private var input: AVCaptureDeviceInput?
 
     /// Solo se toca en `videoQueue`.
@@ -54,27 +58,72 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     // Solo en el hilo principal.
     private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    private var currentDevice: AVCaptureDevice?
+    /// Último ángulo horizontal (0° o 180°) aplicado a la salida.
+    private var captureAngle: CGFloat = 0
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var rotationObservations: [NSKeyValueObservation] = []
 
     // MARK: - API
 
     /// Configura (o reconfigura) la sesión y la arranca. `completion` en el hilo principal.
-    func start(resolution: Resolution, completion: @escaping (Error?) -> Void) {
+    /// Si la lente nueva falla, sigue la anterior.
+    func start(resolution: Resolution, lens: Lens, completion: @escaping (Result<CameraCapabilities, Error>) -> Void) {
         sessionQueue.async {
             do {
-                try self.configure(resolution)
+                let device = try self.configure(resolution, lens: lens)
                 self.lockFrameRate(Self.fps)
                 if !self.session.isRunning {
                     self.session.startRunning()
                 }
+                let capabilities = Self.capabilities(of: device)
                 DispatchQueue.main.async {
-                    self.setupRotationIfPossible()
-                    completion(nil)
+                    self.deviceDidChange(to: device)
+                    completion(.success(capabilities))
                 }
             } catch {
-                DispatchQueue.main.async { completion(error) }
+                DispatchQueue.main.async { completion(.failure(error)) }
             }
+        }
+    }
+
+    /// Aplica zoom, linterna, bloqueo y exposición a la lente activa.
+    func apply(_ settings: CameraSettings) {
+        sessionQueue.async {
+            self.withLockedDevice { device in
+                let zoom = min(max(CGFloat(settings.zoom), device.minAvailableVideoZoomFactor),
+                               device.maxAvailableVideoZoomFactor)
+                if device.videoZoomFactor != zoom {
+                    device.videoZoomFactor = zoom
+                }
+
+                let torch: AVCaptureDevice.TorchMode = settings.torch ? .on : .off
+                if device.hasTorch, device.torchMode != torch, device.isTorchModeSupported(torch),
+                   torch == .off || device.isTorchAvailable {
+                    device.torchMode = torch
+                }
+
+                let bias = min(max(Float(settings.exposure), device.minExposureTargetBias), device.maxExposureTargetBias)
+                if device.exposureTargetBias != bias {
+                    device.setExposureTargetBias(bias, completionHandler: nil)
+                }
+
+                if settings.locked {
+                    if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
+                    if device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
+                } else if device.focusMode == .locked || device.exposureMode == .locked {
+                    Self.setContinuousFocusAndExposure(device, at: CGPoint(x: 0.5, y: 0.5))
+                }
+            }
+        }
+    }
+
+    /// Enfoca y mide la luz en un punto de la vista previa. Hilo principal.
+    func focus(atPreviewPoint point: CGPoint) {
+        guard let devicePoint = previewLayer?.captureDevicePointConverted(fromLayerPoint: point),
+              (0...1).contains(devicePoint.x), (0...1).contains(devicePoint.y) else { return }
+        sessionQueue.async {
+            self.withLockedDevice { Self.setContinuousFocusAndExposure($0, at: devicePoint) }
         }
     }
 
@@ -98,7 +147,7 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     /// Llamar desde el hilo principal cuando la vista previa tenga su capa.
     func attachPreview(_ layer: AVCaptureVideoPreviewLayer) {
         previewLayer = layer
-        setupRotationIfPossible()
+        setupRotation()
     }
 
     // MARK: - AVCaptureVideoDataOutputSampleBufferDelegate
@@ -109,16 +158,19 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     // MARK: - Configuración (en sessionQueue)
 
-    private func configure(_ resolution: Resolution) throws {
+    private func configure(_ resolution: Resolution, lens: Lens) throws -> AVCaptureDevice {
+        guard let device = lens.device else { throw CameraError.noCamera }
         session.beginConfiguration()
         defer { session.commitConfiguration() }
 
-        if input == nil {
-            guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
-                throw CameraError.noCamera
-            }
+        if input?.device != device {
             let newInput = try AVCaptureDeviceInput(device: device)
-            guard session.canAddInput(newInput) else { throw CameraError.cannotAddInput }
+            let oldInput = input
+            if let oldInput { session.removeInput(oldInput) }
+            guard session.canAddInput(newInput) else {
+                if let oldInput { session.addInput(oldInput) }
+                throw CameraError.cannotAddInput
+            }
             session.addInput(newInput)
             input = newInput
         }
@@ -136,6 +188,30 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             guard session.canAddOutput(output) else { throw CameraError.cannotAddOutput }
             session.addOutput(output)
         }
+        return device
+    }
+
+    private static func capabilities(of device: AVCaptureDevice) -> CameraCapabilities {
+        CameraCapabilities(
+            lenses: Lens.available,
+            maxZoom: min(Double(device.maxAvailableVideoZoomFactor), zoomLimit),
+            hasTorch: device.hasTorch,
+            exposureRange: max(Double(device.minExposureTargetBias), -exposureLimit)...min(Double(device.maxExposureTargetBias), exposureLimit)
+        )
+    }
+
+    private func withLockedDevice(_ body: (AVCaptureDevice) -> Void) {
+        guard let device = input?.device, (try? device.lockForConfiguration()) != nil else { return }
+        body(device)
+        device.unlockForConfiguration()
+    }
+
+    /// El dispositivo debe estar bloqueado para configuración.
+    private static func setContinuousFocusAndExposure(_ device: AVCaptureDevice, at point: CGPoint) {
+        if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = point }
+        if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+        if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = point }
+        if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
     }
 
     private func lockFrameRate(_ fps: Int32) {
@@ -152,21 +228,41 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     // MARK: - Rotación (hilo principal)
 
-    private func setupRotationIfPossible() {
-        guard rotationCoordinator == nil, let device = input?.device, let previewLayer else { return }
+    private func deviceDidChange(to device: AVCaptureDevice) {
+        if let currentDevice, currentDevice.position != device.position {
+            // El sensor frontal está montado al revés que los traseros.
+            captureAngle = 180 - captureAngle
+        }
+        if currentDevice != device {
+            currentDevice = device
+            rotationObservations = []
+            rotationCoordinator = nil
+        }
+        // Al cambiar de entrada la salida estrena conexión, sin el ángulo anterior.
+        applyCaptureAngle()
+        setupRotation()
+    }
+
+    private func setupRotation() {
+        guard rotationCoordinator == nil, let device = currentDevice, let previewLayer else { return }
         let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
         rotationCoordinator = coordinator
         rotationObservations = [
             coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] coordinator, _ in
                 let angle = coordinator.videoRotationAngleForHorizonLevelPreview
                 DispatchQueue.main.async {
-                    guard let connection = self?.previewLayer?.connection,
+                    guard let self, coordinator === self.rotationCoordinator,
+                          let connection = self.previewLayer?.connection,
                           connection.isVideoRotationAngleSupported(angle) else { return }
                     connection.videoRotationAngle = angle
                 }
             },
             coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.initial, .new]) { [weak self] coordinator, _ in
-                self?.updateCaptureAngle(coordinator.videoRotationAngleForHorizonLevelCapture)
+                let angle = coordinator.videoRotationAngleForHorizonLevelCapture
+                DispatchQueue.main.async {
+                    guard let self, coordinator === self.rotationCoordinator else { return }
+                    self.updateCaptureAngle(angle)
+                }
             },
         ]
     }
@@ -176,12 +272,18 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         var normalized = angle.truncatingRemainder(dividingBy: 360)
         if normalized < 0 { normalized += 360 }
         guard normalized == 0 || normalized == 180 else { return }
+        captureAngle = normalized
+        applyCaptureAngle()
+    }
+
+    private func applyCaptureAngle() {
+        let angle = captureAngle
         sessionQueue.async {
             guard let connection = self.output.connection(with: .video),
-                  connection.isVideoRotationAngleSupported(normalized),
-                  connection.videoRotationAngle != normalized
+                  connection.isVideoRotationAngleSupported(angle),
+                  connection.videoRotationAngle != angle
             else { return }
-            connection.videoRotationAngle = normalized
+            connection.videoRotationAngle = angle
         }
     }
 }
