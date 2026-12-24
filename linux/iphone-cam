@@ -262,8 +262,9 @@ while true; do
 
   # Una segunda salida en vez de leer la webcam: si la ventana la abriera, Meet ya no podría.
   preview_out=()
-  # Uno de cada dos cuadros: el iPhone manda marcas de tiempo inservibles, así que el filtro fps no sirve.
-  [[ -n $PREVIEW ]] && preview_out=(-vf "select='not(mod(n\,2))',scale=640:360:flags=fast_bilinear"
+  # El iPhone no manda marcas de tiempo: se toma uno de cada dos cuadros y se numeran de nuevo,
+  # porque el codificador JPEG rechaza cuadros repetidos y ese error tumbaría también la webcam.
+  [[ -n $PREVIEW ]] && preview_out=(-vf "select='not(mod(n\,2))',setpts=N/(15*TB),scale=640:360:flags=fast_bilinear"
     -fps_mode passthrough -q:v 5 -f image2 -update 1 -atomic_writing 1 "$PREVIEW")
 
   : >"$ERRLOG"
