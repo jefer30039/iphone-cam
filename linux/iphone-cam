@@ -267,7 +267,8 @@ while true; do
     -fps_mode passthrough -q:v 5 -f image2 -update 1 -atomic_writing 1 "$PREVIEW")
 
   : >"$ERRLOG"
-  ffmpeg -hide_banner -nostdin -nostats -loglevel info \
+  # -y: la vista previa de la conexión anterior sigue ahí y hay que pisarla.
+  ffmpeg -y -hide_banner -nostdin -nostats -loglevel info \
     -fflags nobuffer -flags low_delay \
     -probesize 1000000 -analyzeduration 500000 \
     -rw_timeout 5000000 \
