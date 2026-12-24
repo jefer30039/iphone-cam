@@ -23,6 +23,7 @@ MODE="usb"
 HOST="127.0.0.1"
 DISCOVER=0
 STATUS=0
+PREVIEW=""
 
 IPROXY_PID=""
 FFMPEG_PID=""
@@ -50,6 +51,7 @@ Uso: iphone-cam [opciones]
                    si no lo encuentra, usa la IP que muestra la app.
   --auto           USB si el iPhone está conectado por cable; si no, Wi‑Fi.
   --status         Imprimir el estado en stdout (para la ventana iphone-cam-gui).
+  --preview RUTA   Guardar ahí una imagen JPEG pequeña del video, renovada 15 veces por segundo.
   --device RUTA    Dispositivo v4l2loopback de salida (predeterminado: $DEVICE).
   --port N         Puerto TCP de la app (predeterminado: $PORT).
   -h, --help       Mostrar esta ayuda.
@@ -73,6 +75,7 @@ while (($#)); do
       ;;
     --auto) MODE="auto"; HOST=""; DISCOVER=1; shift ;;
     --status) STATUS=1; shift ;;
+    --preview) PREVIEW="${2:?falta la ruta de la vista previa}"; shift 2 ;;
     --device) DEVICE="${2:?falta la ruta del dispositivo}"; shift 2 ;;
     --port) PORT="${2:?falta el puerto}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -145,6 +148,7 @@ cleanup() {
   [[ -n $IPROXY_PID ]] && kill "$IPROXY_PID" 2>/dev/null
   wait 2>/dev/null
   [[ -n $ERRLOG ]] && rm -f "$ERRLOG"
+  [[ -n $PREVIEW ]] && rm -f "$PREVIEW"
   log "Cámara apagada."
 }
 trap cleanup EXIT
@@ -254,6 +258,11 @@ while true; do
     last_found=$HOST
   fi
 
+  # Una segunda salida en vez de leer la webcam: si la ventana la abriera, Meet ya no podría.
+  preview_out=()
+  [[ -n $PREVIEW ]] && preview_out=(-vf "fps=15,scale=640:360:flags=fast_bilinear" -q:v 5
+    -f image2 -update 1 -atomic_writing 1 "$PREVIEW")
+
   : >"$ERRLOG"
   ffmpeg -hide_banner -nostdin -nostats -loglevel info \
     -fflags nobuffer -flags low_delay \
@@ -261,7 +270,7 @@ while true; do
     -rw_timeout 5000000 \
     -framerate "$FPS" -f h264 -i "tcp://$HOST:$STREAM_PORT" \
     -vf "scale=$OUT_SIZE" -pix_fmt yuv420p "${FPS_MODE[@]}" \
-    -f v4l2 "$DEVICE" 2>"$ERRLOG" &
+    -f v4l2 "$DEVICE" "${preview_out[@]}" 2>"$ERRLOG" &
   FFMPEG_PID=$!
 
   announced=0

@@ -38,7 +38,7 @@ Para actualizar, repite los pasos con el `.ipa` nuevo y reemplaza el anterior.
 2. En la PC, abre **iPhone Cam** desde el menú de aplicaciones.
 3. En Meet, Zoom u otro programa, elige la cámara **iPhone Cam**. Si ya estaba abierto, recarga la página o reinícialo.
 
-Cerrar la ventana de la PC apaga la cámara. La app debe quedar visible en el iPhone: iOS corta la cámara si pasa a segundo plano o se bloquea la pantalla.
+La ventana muestra una vista previa de lo que ven los demás; se puede apagar con el interruptor **Vista previa**. Cerrar la ventana apaga la cámara. La app debe quedar visible en el iPhone: iOS corta la cámara si pasa a segundo plano o se bloquea la pantalla.
 
 **Por USB:** conecta el cable, desbloquea el iPhone y toca **Confiar** la primera vez.
 **Por Wi‑Fi:** el iPhone y la PC deben estar en la misma red. La PC encuentra el iPhone sola.

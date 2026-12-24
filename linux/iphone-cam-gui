@@ -14,9 +14,10 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 APP_ID = "io.github.jefer30039.iphonecam"
+PREVIEW = os.path.join(GLib.get_user_runtime_dir(), f"iphone-cam-preview-{os.getpid()}.jpg")
 MODES = [("Automático", "--auto"), ("USB", "--usb"), ("Wi‑Fi", "--wifi")]
 LENSES = {"ultrawide": "Ultra gran angular (0,5×)", "wide": "Principal (1×)", "tele": "Teleobjetivo", "front": "Frontal"}
 STATUS = {
@@ -130,9 +131,40 @@ class Control:
         return GLib.SOURCE_REMOVE
 
 
+class Preview:
+    """Muestra la imagen que deja iphone-cam --preview. No lee la webcam: eso la bloquearía para Meet."""
+
+    def __init__(self, picture, path):
+        self.picture = picture
+        self.path = path
+        self.mtime = None
+        self.timer = 0
+
+    def start(self):
+        if not self.timer:
+            self.timer = GLib.timeout_add(66, self._poll)
+
+    def stop(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        self.mtime = None
+        self.picture.set_paintable(None)
+
+    def _poll(self):
+        try:
+            mtime = os.stat(self.path).st_mtime_ns
+            if mtime != self.mtime:
+                self.mtime = mtime
+                self.picture.set_paintable(Gdk.Texture.new_from_filename(self.path))
+        except (OSError, GLib.Error):
+            pass
+        return GLib.SOURCE_CONTINUE
+
+
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="iPhone Cam", default_width=420, default_height=660)
+        super().__init__(application=app, title="iPhone Cam", default_width=460, default_height=760)
         self.process = None
         self.generation = 0
         self.updating = False
@@ -147,15 +179,22 @@ class Window(Adw.ApplicationWindow):
         self.retry.add_css_class("pill")
         self.retry.add_css_class("suggested-action")
         self.retry.connect("clicked", lambda _: self.start())
+        self.icon = Gtk.Image(icon_name=APP_ID, pixel_size=72)
+        self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True, height_request=240)
+        self.screen = Gtk.Frame(child=self.picture, visible=False)
+        self.preview = Preview(self.picture, PREVIEW)
+        self.is_live = False
         status = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=12, margin_bottom=6)
-        for child in (Gtk.Image(icon_name=APP_ID, pixel_size=72),
-                      self.status_title, self.status_text, self.retry):
+        for child in (self.screen, self.icon, self.status_title, self.status_text, self.retry):
             status.append(child)
 
         self.mode = Adw.ComboRow(title="Conexión", model=Gtk.StringList.new([name for name, _ in MODES]))
         self.mode.connect("notify::selected", lambda *_: self.start())
+        self.show_preview = Adw.SwitchRow(title="Vista previa", subtitle="Lo mismo que ven los demás", active=True)
+        self.show_preview.connect("notify::active", lambda *_: self.update_preview())
         connection = Adw.PreferencesGroup()
         connection.add(self.mode)
+        connection.add(self.show_preview)
 
         self.controls = Adw.PreferencesGroup(title="Cámara", visible=False)
         self.lens = self.combo("Lente", lambda i: self.control.set(lens=self.lenses[i]))
@@ -261,7 +300,7 @@ class Window(Adw.ApplicationWindow):
             self.show_error("No se encontró iphone-cam. Ejecuta linux/install.sh")
             return
         # pdeathsig: si la ventana muere de golpe, la cámara también se apaga.
-        command = ["setpriv", "--pdeathsig", "TERM", path, MODES[self.mode.get_selected()][1], "--status"]
+        command = ["setpriv", "--pdeathsig", "TERM", path, MODES[self.mode.get_selected()][1], "--status", "--preview", PREVIEW]
         try:
             self.process = Gio.Subprocess.new(command, Gio.SubprocessFlags.STDOUT_PIPE)
         except GLib.Error as error:
@@ -271,8 +310,22 @@ class Window(Adw.ApplicationWindow):
         reader = Gio.DataInputStream.new(self.process.get_stdout_pipe())
         reader.read_line_async(GLib.PRIORITY_DEFAULT, None, self.on_line, self.generation)
 
+    def set_live(self, live):
+        self.is_live = live
+        self.update_preview()
+
+    def update_preview(self):
+        visible = self.is_live and self.show_preview.get_active()
+        self.screen.set_visible(visible)
+        self.icon.set_visible(not visible)
+        if visible:
+            self.preview.start()
+        else:
+            self.preview.stop()
+
     def stop(self):
         self.control.close()
+        self.set_live(False)
         if self.process:
             self.generation += 1
             process, self.process = self.process, None
@@ -290,6 +343,7 @@ class Window(Adw.ApplicationWindow):
         if line is None:
             self.process = None
             self.control.close()
+            self.set_live(False)
             if not self.retry.get_visible():
                 self.show_error("El receptor se cerró.")
             return
@@ -302,8 +356,10 @@ class Window(Adw.ApplicationWindow):
             host, port = detail.split()
             self.show_status("Transmitiendo", f"Elige «iPhone Cam» como cámara.\nConectado por {'USB' if host == '127.0.0.1' else 'Wi‑Fi'}.")
             self.control.open(host, int(port))
+            self.set_live(True)
             return
         self.control.close()
+        self.set_live(False)
         if name == "error":
             self.show_error(detail)
         elif name in STATUS:
