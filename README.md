@@ -25,7 +25,7 @@ No lo ejecutes con `sudo`: el instalador pide la contraseña solo si falta algo.
 
 ### 2. En el iPhone
 
-1. Consigue `iPhoneCam.ipa`: en GitHub, pestaña **Actions** → la última ejecución en verde → artifact `iPhoneCam-ipa`. Se descarga como `.zip` (hay que haber iniciado sesión en GitHub); el `.ipa` está dentro.
+1. Descarga `iPhoneCam.ipa` de la [última versión](https://github.com/jefer30039/iphone-cam/releases/latest), en la sección *Assets*. Para probar cambios aún no publicados: pestaña **Actions** → la última ejecución en verde → artifact `iPhoneCam-ipa` (pide iniciar sesión en GitHub y se descarga como `.zip`, con el `.ipa` dentro).
 2. Pásalo al iPhone, por ejemplo con Google Drive, y guárdalo en **Archivos**.
 3. Abre LiveContainer, toca **+** arriba a la derecha y elige el `.ipa`.
 4. Abre iPhone Cam desde LiveContainer y acepta los permisos de cámara y de red local. iOS los pide a nombre de LiveContainer.
