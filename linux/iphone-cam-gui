@@ -148,7 +148,7 @@ class Window(Adw.ApplicationWindow):
         self.retry.add_css_class("suggested-action")
         self.retry.connect("clicked", lambda _: self.start())
         status = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=12, margin_bottom=6)
-        for child in (Gtk.Image(icon_name="camera-web-symbolic", pixel_size=56, css_classes=["dim-label"]),
+        for child in (Gtk.Image(icon_name=APP_ID, pixel_size=72),
                       self.status_title, self.status_text, self.retry):
             status.append(child)
 
@@ -324,6 +324,7 @@ class Window(Adw.ApplicationWindow):
 
 
 def main():
+    Gtk.Window.set_default_icon_name(APP_ID)
     app = Adw.Application(application_id=APP_ID)
     app.connect("activate", lambda app: (app.get_active_window() or Window(app)).present())
     for sig in (signal.SIGINT, signal.SIGTERM):

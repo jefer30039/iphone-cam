@@ -12,6 +12,8 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="$HOME/.local/bin"
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 DESKTOP="$APPS/io.github.jefer30039.iphonecam.desktop"
+ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+ICON="$ICONS/scalable/apps/io.github.jefer30039.iphonecam.svg"
 MODPROBE_CONF=/etc/modprobe.d/v4l2loopback.conf
 MODULES_CONF=/etc/modules-load.d/v4l2loopback.conf
 
@@ -24,7 +26,7 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 ((EUID != 0)) || die "No lo ejecutes con sudo; el script lo pide cuando hace falta."
 
 if [[ ${1:-} == --uninstall ]]; then
-  rm -f "$BIN/iphone-cam" "$BIN/iphone-cam-gui" "$DESKTOP"
+  rm -f "$BIN/iphone-cam" "$BIN/iphone-cam-gui" "$DESKTOP" "$ICON"
   say "Desinstalado. La configuración de v4l2loopback sigue en $MODPROBE_CONF y $MODULES_CONF."
   exit 0
 fi
@@ -78,6 +80,8 @@ fi
 
 mkdir -p "$BIN" "$APPS"
 install -m 755 "$SRC/iphone-cam" "$SRC/iphone-cam-gui" "$BIN/"
+install -D -m 644 "$SRC/iphone-cam.svg" "$ICON"
+gtk-update-icon-cache -q -t "$ICONS" 2>/dev/null || true
 sed "s|@BIN@|$BIN|" "$SRC/iphone-cam.desktop" >"$DESKTOP"
 update-desktop-database "$APPS" 2>/dev/null || true
 
