@@ -134,7 +134,9 @@ ensure_device() {
 ensure_device
 
 # ffmpeg >= 5.1 usa -fps_mode; los anteriores, -vsync.
-if ffmpeg -hide_banner -h long 2>/dev/null | grep -q -- '-fps_mode'; then
+# Sin tubería: con pipefail, el grep -q cortaría a ffmpeg y la prueba fallaría siempre.
+ffmpeg_help=$(ffmpeg -hide_banner -h long 2>/dev/null)
+if [[ $ffmpeg_help == *-fps_mode* ]]; then
   FPS_MODE=(-fps_mode passthrough)
 else
   FPS_MODE=(-vsync passthrough)
@@ -260,8 +262,9 @@ while true; do
 
   # Una segunda salida en vez de leer la webcam: si la ventana la abriera, Meet ya no podría.
   preview_out=()
-  [[ -n $PREVIEW ]] && preview_out=(-vf "fps=15,scale=640:360:flags=fast_bilinear" -q:v 5
-    -f image2 -update 1 -atomic_writing 1 "$PREVIEW")
+  # Uno de cada dos cuadros: el iPhone manda marcas de tiempo inservibles, así que el filtro fps no sirve.
+  [[ -n $PREVIEW ]] && preview_out=(-vf "select='not(mod(n\,2))',scale=640:360:flags=fast_bilinear"
+    -fps_mode passthrough -q:v 5 -f image2 -update 1 -atomic_writing 1 "$PREVIEW")
 
   : >"$ERRLOG"
   ffmpeg -hide_banner -nostdin -nostats -loglevel info \
